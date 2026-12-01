@@ -1,0 +1,8 @@
+services:
+  flask:
+    build: .
+    container_name: flask-app
+    ports:
+      - "5001:5000"
+    volumes:
+      - ./downloaded_pdfs:/app/downloaded_pdfs

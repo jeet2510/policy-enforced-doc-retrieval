@@ -1,0 +1,292 @@
+import os
+import re
+import time
+import string
+import itertools
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin
+import requests
+from bs4 import BeautifulSoup
+from flask import Flask, request, jsonify, render_template_string
+
+app = Flask(__name__)
+
+# Configuration
+BATCH_SIZE = 60
+MIN_RESPONSE_LENGTH = 1500
+DOWNLOAD_FOLDER = os.path.join(os.getcwd(), "downloaded_pdfs")
+os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+
+HTML_UI = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>URL Parameter Iterator & PDF Downloader</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 30px; }
+        .container { max-width: 900px; margin: auto; background: #1e293b; padding: 25px; border-radius: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
+        h1 { margin-top: 0; font-size: 22px; color: #38bdf8; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 15px; }
+        .full { grid-column: span 2; }
+        label { display: block; font-size: 13px; margin-bottom: 5px; color: #94a3b8; }
+        input { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; font-family: monospace; }
+        button { background: #0284c7; color: white; border: none; padding: 12px 20px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 14px; }
+        button:hover { background: #0369a1; }
+        button:disabled { background: #475569; cursor: not-allowed; }
+        .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; margin-top: 25px; }
+        .card { background: #0f172a; padding: 15px; border-radius: 8px; border: 1px solid #334155; text-align: center; }
+        .card h2 { margin: 5px 0 0; font-size: 28px; color: #38bdf8; }
+        .card span { font-size: 12px; color: #94a3b8; text-transform: uppercase; }
+        #log { margin-top: 20px; background: #020617; padding: 15px; border-radius: 8px; height: 260px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.5; border: 1px solid #334155; }
+        .log-hit { color: #4ade80; }
+        .log-dl { color: #38bdf8; font-weight: bold; }
+        .log-err { color: #f87171; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>URL Parameter Iterator & Kiosk PDF Downloader</h1>
+    <div class="grid">
+        <div class="full">
+            <label>Base Target URL (up to ?f=)</label>
+            <input type="text" id="baseUrl" placeholder="https://example.com/view.aspx?f=" value="https://example.com/view.aspx?f=">
+        </div>
+        <div>
+            <label>Starting String (7 chars, a–z)</label>
+            <input type="text" id="startStr" value="lyxztxe" maxlength="10">
+        </div>
+        <div>
+            <label>Iterations (1 iteration = 60 concurrent requests)</label>
+            <input type="number" id="iterations" value="1" min="1" max="1000">
+        </div>
+        <div class="full">
+            <label>Optional Session Cookie (if endpoint requires auth)</label>
+            <input type="text" id="cookie" placeholder="ASP.NET_SessionId=...">
+        </div>
+    </div>
+    <button id="startBtn" onclick="startProcess()">Start Batch Execution</button>
+
+    <div class="stats">
+        <div class="card"><span>Requests Sent</span><h2 id="statSent">0</h2></div>
+        <div class="card"><span>Valid Responses (&gt;1500B)</span><h2 id="statValid">0</h2></div>
+        <div class="card"><span>Documents Downloaded</span><h2 id="statDownloaded">0</h2></div>
+    </div>
+
+    <div id="log">Ready. Saving files to: <strong>{{ folder }}</strong><br></div>
+</div>
+
+<script>
+function logMsg(msg, cls = "") {
+    const log = document.getElementById("log");
+    log.innerHTML += `<div class="${cls}">${msg}</div>`;
+    log.scrollTop = log.scrollHeight;
+}
+
+async function startProcess() {
+    const btn = document.getElementById("startBtn");
+    const baseUrl = document.getElementById("baseUrl").value.trim();
+    const startStr = document.getElementById("startStr").value.trim().toLowerCase();
+    const iterations = parseInt(document.getElementById("iterations").value, 10);
+    const cookie = document.getElementById("cookie").value.trim();
+
+    if (!baseUrl || !startStr || isNaN(iterations) || iterations < 1) {
+        alert("Please fill in a valid URL, starting string, and iteration count.");
+        return;
+    }
+
+    btn.disabled = true;
+    let totalSent = 0, totalValid = 0, totalDownloaded = 0;
+    document.getElementById("statSent").innerText = "0";
+    document.getElementById("statValid").innerText = "0";
+    document.getElementById("statDownloaded").innerText = "0";
+
+    logMsg(`Starting ${iterations} iteration(s) (${iterations * 60} total combinations) from "${startStr}"...`);
+
+    for (let i = 0; i < iterations; i++) {
+        logMsg(`--- Running Iteration ${i + 1} of ${iterations} (60 requests) ---`);
+        try {
+            const res = await fetch("/run-batch", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    base_url: baseUrl,
+                    start_str: startStr,
+                    batch_index: i,
+                    cookie: cookie
+                })
+            });
+            const data = await res.json();
+            if (data.error) {
+                logMsg(`Error: ${data.error}`, "log-err");
+                break;
+            }
+
+            totalSent += data.sent;
+            totalValid += data.valid_responses;
+            totalDownloaded += data.downloaded;
+
+            document.getElementById("statSent").innerText = totalSent;
+            document.getElementById("statValid").innerText = totalValid;
+            document.getElementById("statDownloaded").innerText = totalDownloaded;
+
+            data.logs.forEach(item => {
+                logMsg(item.msg, item.type);
+            });
+        } catch (err) {
+            logMsg(`Batch ${i + 1} failed: ${err}`, "log-err");
+            break;
+        }
+    }
+
+    logMsg(`<strong>Completed!</strong> Sent: ${totalSent} | Valid Responses: ${totalValid} | Downloaded: ${totalDownloaded}`, "log-hit");
+    btn.disabled = false;
+}
+</script>
+</body>
+</html>
+"""
+
+def str_to_int(s):
+    """Convert base-26 lowercase string (a=0..z=25) to integer."""
+    num = 0
+    for ch in s:
+        num = num * 26 + (ord(ch) - ord('a'))
+    return num
+
+def int_to_str(num, length):
+    """Convert integer back to base-26 lowercase string of fixed length."""
+    chars = []
+    for _ in range(length):
+        chars.append(chr(ord('a') + (num % 26)))
+        num //= 26
+    return "".join(reversed(chars))
+
+def extract_and_download_pdf(session, page_url, html_text, code):
+    """
+    Handles both direct PDF streams and ASP.NET kiosk viewer pages
+    containing <embed>, <iframe>, <object>, or direct download links.
+    """
+    soup = BeautifulSoup(html_text, "html.parser")
+    pdf_url = None
+
+    # 1. Check iframe, embed, object tags used by kiosk viewers
+    for tag in soup.find_all(["iframe", "embed", "object", "a"]):
+        src = tag.get("src") or tag.get("data") or tag.get("href")
+        if src and (".pdf" in src.lower() or "download" in src.lower() or "handler" in src.lower() or "ashx" in src.lower()):
+            pdf_url = urljoin(page_url, src)
+            break
+
+    # 2. Fallback: regex search for embedded PDF paths inside inline scripts
+    if not pdf_url:
+        match = re.search(r'["\']([^"\']+\.(?:pdf|ashx)[^"\']*)["\']', html_text, re.IGNORECASE)
+        if match:
+            pdf_url = urljoin(page_url, match.group(1))
+
+    if not pdf_url:
+        return False, None
+
+    r_pdf = session.get(pdf_url, timeout=15)
+    if r_pdf.status_code == 200 and len(r_pdf.content) > 500:
+        filename = os.path.join(DOWNLOAD_FOLDER, f"{code}.pdf")
+        with open(filename, "wb") as f:
+            f.write(r_pdf.content)
+        return True, filename
+
+    return False, None
+
+def process_single_code(base_url, code, cookie_header):
+    url = f"{base_url}{code}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+
+    session = requests.Session()
+    session.headers.update(headers)
+
+    try:
+        resp = session.get(url, timeout=15)
+        content_len = len(resp.content)
+
+        # Filter out empty ASP.NET shells (<= 1500 bytes)
+        if content_len <= MIN_RESPONSE_LENGTH:
+            return {"status": "empty", "code": code, "len": content_len}
+
+        # Case A: Endpoint directly returns application/pdf
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if "application/pdf" in content_type or resp.content[:4] == b"%PDF":
+            filename = os.path.join(DOWNLOAD_FOLDER, f"{code}.pdf")
+            with open(filename, "wb") as f:
+                f.write(resp.content)
+            return {"status": "downloaded", "code": code, "len": content_len, "file": filename}
+
+        # Case B: Endpoint opens HTML kiosk viewer containing embedded PDF / download button
+        downloaded, filename = extract_and_download_pdf(session, url, resp.text, code)
+        if downloaded:
+            return {"status": "downloaded", "code": code, "len": content_len, "file": filename}
+
+        return {"status": "valid_no_pdf", "code": code, "len": content_len}
+
+    except Exception as e:
+        return {"status": "error", "code": code, "error": str(e)}
+
+@app.route("/")
+def index():
+    return render_template_string(HTML_UI, folder=DOWNLOAD_FOLDER)
+
+@app.route("/run-batch", methods=["POST"])
+def run_batch():
+    data = request.json
+    base_url = data.get("base_url", "")
+    start_str = data.get("start_str", "lyxztxe")
+    batch_index = int(data.get("batch_index", 0))
+    cookie = data.get("cookie", "")
+
+    if not all(c in string.ascii_lowercase for c in start_str):
+        return jsonify({"error": "Starting string must only contain lowercase letters a-z."}), 400
+
+    length = len(start_str)
+    max_val = 26 ** length
+    start_num = str_to_int(start_str) + (batch_index * BATCH_SIZE)
+
+    codes = [int_to_str((start_num + offset) % max_val, length) for offset in range(BATCH_SIZE)]
+
+    sent = len(codes)
+    valid_responses = 0
+    downloaded = 0
+    logs = []
+
+    with ThreadPoolExecutor(max_workers=BATCH_SIZE) as executor:
+        futures = {executor.submit(process_single_code, base_url, c, cookie): c for c in codes}
+        for future in as_completed(futures):
+            res = future.result()
+            if res["status"] == "downloaded":
+                valid_responses += 1
+                downloaded += 1
+                logs.append({
+                    "type": "log-dl",
+                    "msg": f"[DOWNLOADED] f={res['code']} ({res['len']} bytes) -> Saved as {res['code']}.pdf"
+                })
+            elif res["status"] == "valid_no_pdf":
+                valid_responses += 1
+                logs.append({
+                    "type": "log-hit",
+                    "msg": f"[VALID >1500B] f={res['code']} ({res['len']} bytes) - Kiosk HTML saved/inspected, no direct PDF link matched"
+                })
+            elif res["status"] == "error":
+                logs.append({
+                    "type": "log-err",
+                    "msg": f"[ERROR] f={res['code']} -> {res['error']}"
+                })
+
+    return jsonify({
+        "sent": sent,
+        "valid_responses": valid_responses,
+        "downloaded": downloaded,
+        "logs": logs
+    })
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
