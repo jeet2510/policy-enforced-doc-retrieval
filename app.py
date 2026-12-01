@@ -1,8 +1,6 @@
 import os
 import re
-import time
 import string
-import itertools
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin
 import requests
@@ -13,7 +11,6 @@ app = Flask(__name__)
 
 # Configuration
 BATCH_SIZE = 60
-MIN_RESPONSE_LENGTH = 1500
 DOWNLOAD_FOLDER = os.path.join(os.getcwd(), "downloaded_pdfs")
 os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
 
@@ -69,7 +66,7 @@ HTML_UI = """
 
     <div class="stats">
         <div class="card"><span>Requests Sent</span><h2 id="statSent">0</h2></div>
-        <div class="card"><span>Valid Responses (&gt;1500B)</span><h2 id="statValid">0</h2></div>
+        <div class="card"><span>PDF MIME Matches</span><h2 id="statValid">0</h2></div>
         <div class="card"><span>Documents Downloaded</span><h2 id="statDownloaded">0</h2></div>
     </div>
 
@@ -139,7 +136,7 @@ async function startProcess() {
         }
     }
 
-    logMsg(`<strong>Completed!</strong> Sent: ${totalSent} | Valid Responses: ${totalValid} | Downloaded: ${totalDownloaded}`, "log-hit");
+    logMsg(`<strong>Completed!</strong> Sent: ${totalSent} | PDF MIME Matches: ${totalValid} | Downloaded: ${totalDownloaded}`, "log-hit");
     btn.disabled = false;
 }
 </script>
@@ -162,38 +159,44 @@ def int_to_str(num, length):
         num //= 26
     return "".join(reversed(chars))
 
+def is_pdf_response(resp):
+    """Check MIME type (Content-Type) and PDF magic header."""
+    mime_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    has_pdf_mime = mime_type == "application/pdf"
+    has_pdf_magic = resp.content.startswith(b"%PDF-") or resp.content[:4] == b"%PDF"
+    return has_pdf_mime or has_pdf_magic, mime_type
+
 def extract_and_download_pdf(session, page_url, html_text, code):
     """
-    Handles both direct PDF streams and ASP.NET kiosk viewer pages
-    containing <embed>, <iframe>, <object>, or direct download links.
+    Handles ASP.NET kiosk viewer pages containing <embed>, <iframe>,
+    <object>, <a>, or script references, verifying PDF MIME type before saving.
     """
     soup = BeautifulSoup(html_text, "html.parser")
     pdf_url = None
 
-    # 1. Check iframe, embed, object tags used by kiosk viewers
     for tag in soup.find_all(["iframe", "embed", "object", "a"]):
         src = tag.get("src") or tag.get("data") or tag.get("href")
         if src and (".pdf" in src.lower() or "download" in src.lower() or "handler" in src.lower() or "ashx" in src.lower()):
             pdf_url = urljoin(page_url, src)
             break
 
-    # 2. Fallback: regex search for embedded PDF paths inside inline scripts
     if not pdf_url:
         match = re.search(r'["\']([^"\']+\.(?:pdf|ashx)[^"\']*)["\']', html_text, re.IGNORECASE)
         if match:
             pdf_url = urljoin(page_url, match.group(1))
 
     if not pdf_url:
-        return False, None
+        return False, None, None
 
     r_pdf = session.get(pdf_url, timeout=15)
-    if r_pdf.status_code == 200 and len(r_pdf.content) > 500:
+    is_pdf, mime_type = is_pdf_response(r_pdf)
+    if r_pdf.status_code == 200 and is_pdf and len(r_pdf.content) > 0:
         filename = os.path.join(DOWNLOAD_FOLDER, f"{code}.pdf")
         with open(filename, "wb") as f:
             f.write(r_pdf.content)
-        return True, filename
+        return True, filename, mime_type
 
-    return False, None
+    return False, None, mime_type
 
 def process_single_code(base_url, code, cookie_header):
     url = f"{base_url}{code}"
@@ -209,25 +212,39 @@ def process_single_code(base_url, code, cookie_header):
     try:
         resp = session.get(url, timeout=15)
         content_len = len(resp.content)
+        is_pdf, mime_type = is_pdf_response(resp)
 
-        # Filter out empty ASP.NET shells (<= 1500 bytes)
-        if content_len <= MIN_RESPONSE_LENGTH:
-            return {"status": "empty", "code": code, "len": content_len}
-
-        # Case A: Endpoint directly returns application/pdf
-        content_type = resp.headers.get("Content-Type", "").lower()
-        if "application/pdf" in content_type or resp.content[:4] == b"%PDF":
+        # Case A: Direct PDF response identified by MIME type / PDF header
+        if is_pdf and content_len > 0:
             filename = os.path.join(DOWNLOAD_FOLDER, f"{code}.pdf")
             with open(filename, "wb") as f:
                 f.write(resp.content)
-            return {"status": "downloaded", "code": code, "len": content_len, "file": filename}
+            return {
+                "status": "downloaded",
+                "code": code,
+                "len": content_len,
+                "mime": mime_type or "application/pdf",
+                "file": filename
+            }
 
-        # Case B: Endpoint opens HTML kiosk viewer containing embedded PDF / download button
-        downloaded, filename = extract_and_download_pdf(session, url, resp.text, code)
-        if downloaded:
-            return {"status": "downloaded", "code": code, "len": content_len, "file": filename}
+        # Case B: Non-PDF response (e.g., text/html viewer or form shell); check for embedded PDF link
+        if "text/html" in mime_type or "application/xhtml+xml" in mime_type:
+            downloaded, filename, sub_mime = extract_and_download_pdf(session, url, resp.text, code)
+            if downloaded:
+                return {
+                    "status": "downloaded",
+                    "code": code,
+                    "len": content_len,
+                    "mime": sub_mime or "application/pdf",
+                    "file": filename
+                }
 
-        return {"status": "valid_no_pdf", "code": code, "len": content_len}
+        return {
+            "status": "non_pdf",
+            "code": code,
+            "len": content_len,
+            "mime": mime_type or "unknown"
+        }
 
     except Exception as e:
         return {"status": "error", "code": code, "error": str(e)}
@@ -267,13 +284,12 @@ def run_batch():
                 downloaded += 1
                 logs.append({
                     "type": "log-dl",
-                    "msg": f"[DOWNLOADED] f={res['code']} ({res['len']} bytes) -> Saved as {res['code']}.pdf"
+                    "msg": f"[DOWNLOADED] f={res['code']} ({res['len']} bytes, MIME: {res['mime']}) -> Saved as {res['code']}.pdf"
                 })
-            elif res["status"] == "valid_no_pdf":
-                valid_responses += 1
+            elif res["status"] == "non_pdf":
                 logs.append({
                     "type": "log-hit",
-                    "msg": f"[VALID >1500B] f={res['code']} ({res['len']} bytes) - Kiosk HTML saved/inspected, no direct PDF link matched"
+                    "msg": f"[NON-PDF] f={res['code']} ({res['len']} bytes, MIME: {res['mime']})"
                 })
             elif res["status"] == "error":
                 logs.append({
