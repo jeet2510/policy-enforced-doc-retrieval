@@ -21,24 +21,33 @@ HTML_UI = """
     <meta charset="UTF-8">
     <title>URL Parameter Iterator & PDF Downloader</title>
     <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 30px; }
-        .container { max-width: 900px; margin: auto; background: #1e293b; padding: 25px; border-radius: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
-        h1 { margin-top: 0; font-size: 22px; color: #38bdf8; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f3f6fb; color: #1e293b; margin: 0; padding: 30px; }
+        .container { max-width: 900px; margin: auto; background: #ffffff; padding: 25px; border-radius: 10px; box-shadow: 0 4px 16px rgba(15,23,42,0.08); border: 1px solid #dbe3ef; }
+        h1 { margin-top: 0; font-size: 22px; color: #0369a1; }
         .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 15px; }
         .full { grid-column: span 2; }
-        label { display: block; font-size: 13px; margin-bottom: 5px; color: #94a3b8; }
-        input { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; font-family: monospace; }
+        label { display: block; font-size: 13px; margin-bottom: 5px; color: #475569; font-weight: 600; }
+        input { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #ffffff; color: #172033; box-sizing: border-box; font-family: monospace; }
+        input:focus { outline: 2px solid #bae6fd; border-color: #0284c7; }
         button { background: #0284c7; color: white; border: none; padding: 12px 20px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 14px; }
         button:hover { background: #0369a1; }
-        button:disabled { background: #475569; cursor: not-allowed; }
+        button:disabled { background: #94a3b8; cursor: not-allowed; }
         .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; margin-top: 25px; }
-        .card { background: #0f172a; padding: 15px; border-radius: 8px; border: 1px solid #334155; text-align: center; }
-        .card h2 { margin: 5px 0 0; font-size: 28px; color: #38bdf8; }
-        .card span { font-size: 12px; color: #94a3b8; text-transform: uppercase; }
-        #log { margin-top: 20px; background: #020617; padding: 15px; border-radius: 8px; height: 260px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.5; border: 1px solid #334155; }
-        .log-hit { color: #4ade80; }
-        .log-dl { color: #38bdf8; font-weight: bold; }
-        .log-err { color: #f87171; }
+        .card { background: #f8fafc; padding: 15px; border-radius: 8px; border: 1px solid #dbe3ef; text-align: center; }
+        .card h2 { margin: 5px 0 0; font-size: 28px; color: #0369a1; }
+        .card span { font-size: 12px; color: #475569; text-transform: uppercase; }
+        #log { margin-top: 20px; background: #f8fafc; color: #1e293b; padding: 15px; border-radius: 8px; height: 300px; overflow-y: auto; font-family: monospace; font-size: 12px; line-height: 1.5; border: 1px solid #cbd5e1; }
+        .log-hit { color: #15803d; }
+        .log-dl { color: #0369a1; font-weight: bold; }
+        .log-err { color: #b91c1c; }
+
+        @media print {
+            body { background: #ffffff; color: #000000; padding: 0; }
+            .container { max-width: none; box-shadow: none; border: 0; padding: 0; }
+            button { display: none; }
+            input, .card, #log { background: #ffffff; color: #000000; border-color: #999999; }
+            h1, .card h2, .log-hit, .log-dl, .log-err { color: #000000; }
+        }
     </style>
 </head>
 <body>
